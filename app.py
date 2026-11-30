@@ -1,24 +1,37 @@
 """
 Shoe Size Prediction Web Application
-Linear Regression model trained on height vs shoe size data.
+
+Flask web app serving a Linear Regression model that predicts
+shoe size (EU) from a person's height (cm).
 """
 
-import os
-import json
+from io import StringIO
+
 import numpy as np
 import pandas as pd
-from io import StringIO
-from flask import Flask, render_template, request, jsonify
-from sklearn import linear_model
+from flask import Flask, jsonify, render_template, request
+from sklearn.linear_model import LinearRegression
 from sklearn.model_selection import train_test_split
-import sklearn.metrics as sm
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_squared_error,
+    median_absolute_error,
+    r2_score,
+)
 
-app = Flask(__name__)
+# ── Configuration ────────────────────────────────────────────
+
+HEIGHT_MIN = 100
+HEIGHT_MAX = 220
+TEST_SIZE = 0.35
+RANDOM_STATE = 42
 
 # ── Dataset ──────────────────────────────────────────────────
-# Height (cm) and Shoe Size pairs from the original dataset.
-# Embedded here so the app runs without an external dependency.
-DATASET_CSV = """150,36
+# Height (cm) and Shoe Size (EU) pairs.
+# Embedded so the app runs without an external file dependency.
+
+DATASET_CSV = """\
+150,36
 151,36
 152,37
 153,37
@@ -97,99 +110,122 @@ DATASET_CSV = """150,36
 179,45"""
 
 
-def load_data():
-    """Load the embedded dataset into a DataFrame."""
-    return pd.read_csv(StringIO(DATASET_CSV), header=None, names=["height", "shoe_size"])
+# ── Data & Model ─────────────────────────────────────────────
 
 
-def train_model():
-    """Train the linear regression model and return it with metrics."""
-    data = load_data()
+def _load_data() -> pd.DataFrame:
+    """Parse the embedded CSV into a DataFrame."""
+    return pd.read_csv(
+        StringIO(DATASET_CSV),
+        header=None,
+        names=["height", "shoe_size"],
+    )
+
+
+def _train_model() -> dict:
+    """
+    Train a LinearRegression model on the embedded dataset.
+
+    Returns a dict with the trained model and all data needed
+    by the templates and API.
+    """
+    data = _load_data()
 
     x = data["height"].values.reshape(-1, 1)
     y = data["shoe_size"].values.reshape(-1, 1)
 
     x_train, x_test, y_train, y_test = train_test_split(
-        x, y, test_size=0.35, random_state=42
+        x, y, test_size=TEST_SIZE, random_state=RANDOM_STATE
     )
 
-    regressor = linear_model.LinearRegression()
+    regressor = LinearRegression()
     regressor.fit(x_train, y_train)
 
     y_pred = regressor.predict(x_test)
-    score = regressor.score(x_test, y_test)
-
-    metrics = {
-        "mae": round(float(sm.mean_absolute_error(y_test, y_pred)), 4),
-        "mse": round(float(sm.mean_squared_error(y_test, y_pred)), 4),
-        "median_ae": round(float(sm.median_absolute_error(y_test, y_pred)), 4),
-        "r2": round(float(sm.r2_score(y_test, y_pred)), 4),
-        "score": round(float(score), 4),
-    }
 
     coef = round(float(regressor.coef_[0][0]), 4)
     intercept = round(float(regressor.intercept_[0]), 4)
 
-    equation = f"Y = {coef}X + {intercept}"
-
-    # Build comparison table from test data
-    comparison = []
-    for i in range(len(x_test)):
-        comparison.append({
-            "height": float(x_test[i][0]),
-            "actual": float(y_test[i][0]),
-            "predicted": round(float(y_pred[i][0])),
-        })
-    comparison.sort(key=lambda r: r["height"])
-
-    # Scatter data for the chart
-    scatter_data = {
-        "heights": [float(v) for v in data["height"].values],
-        "sizes": [float(v) for v in data["shoe_size"].values],
+    return {
+        "model": regressor,
+        "coef": coef,
+        "intercept": intercept,
+        "equation": f"Y = {coef}X + {intercept}",
+        "metrics": {
+            "mae": round(float(mean_absolute_error(y_test, y_pred)), 4),
+            "mse": round(float(mean_squared_error(y_test, y_pred)), 4),
+            "median_ae": round(float(median_absolute_error(y_test, y_pred)), 4),
+            "r2": round(float(r2_score(y_test, y_pred)), 4),
+            "score": round(float(regressor.score(x_test, y_test)), 4),
+        },
+        "comparison": sorted(
+            [
+                {
+                    "height": float(x_test[i][0]),
+                    "actual": float(y_test[i][0]),
+                    "predicted": round(float(y_pred[i][0])),
+                }
+                for i in range(len(x_test))
+            ],
+            key=lambda row: row["height"],
+        ),
+        "scatter": {
+            "heights": data["height"].tolist(),
+            "sizes": data["shoe_size"].tolist(),
+        },
     }
 
-    return regressor, metrics, equation, coef, intercept, comparison, scatter_data
+
+# ── App Setup ────────────────────────────────────────────────
+
+app = Flask(__name__)
+ctx = _train_model()
 
 
-# Train once at startup
-model, model_metrics, model_equation, model_coef, model_intercept, comparison_table, scatter_data = train_model()
+# ── Routes ───────────────────────────────────────────────────
 
 
 @app.route("/")
 def index():
+    """Render the main prediction page."""
     return render_template(
         "index.html",
-        metrics=model_metrics,
-        equation=model_equation,
-        coef=model_coef,
-        intercept=model_intercept,
-        comparison=comparison_table,
-        scatter=scatter_data,
+        metrics=ctx["metrics"],
+        equation=ctx["equation"],
+        coef=ctx["coef"],
+        intercept=ctx["intercept"],
+        comparison=ctx["comparison"],
+        scatter=ctx["scatter"],
     )
 
 
 @app.route("/predict", methods=["POST"])
 def predict():
-    """Accept a height value and return the predicted shoe size."""
+    """Accept a height (cm) via JSON or form data, return predicted shoe size."""
     try:
         body = request.get_json(silent=True)
-        if body and "height" in body:
-            height = float(body["height"])
-        else:
-            height = float(request.form.get("height", 0))
-
-        if height < 100 or height > 220:
-            return jsonify({"error": "Height must be between 100 and 220 cm."}), 400
-
-        prediction = model.predict([[height]])[0][0]
-        return jsonify({
-            "height": height,
-            "predicted_size": round(float(prediction)),
-            "predicted_raw": round(float(prediction), 2),
-        })
+        height = float(body["height"]) if body and "height" in body else float(
+            request.form.get("height", 0)
+        )
     except (ValueError, TypeError):
         return jsonify({"error": "Please provide a valid number for height."}), 400
 
+    if not (HEIGHT_MIN <= height <= HEIGHT_MAX):
+        return (
+            jsonify({"error": f"Height must be between {HEIGHT_MIN} and {HEIGHT_MAX} cm."}),
+            400,
+        )
+
+    prediction = float(ctx["model"].predict([[height]])[0][0])
+
+    return jsonify({
+        "height": height,
+        "predicted_size": round(prediction),
+        "predicted_raw": round(prediction, 2),
+    })
+
+
+# ── Entry Point ──────────────────────────────────────────────
 
 if __name__ == "__main__":
     app.run(debug=True, port=5000)
